@@ -99,6 +99,7 @@ def main():
     stop=threading.Event()
     created={}; ready={}; assigned={}; delivered=set(); violations=[]; errors=[]
     accepted_times=[]
+    foreign_offers=set(); authoritative_delivered=set(); authoritative_assigned=set()
     def failure(stage,code,body):
         with lock: errors.append((stage,code,str(body)[:180]))
     def create(i):
@@ -142,6 +143,10 @@ def main():
                     for offer in body.get("offers",[]):
                         if len(active)>=rider["capacity"]: break
                         oid,oid_offer=offer["order_id"],offer["offer_id"]
+                        with lock:
+                            if oid not in created:
+                                foreign_offers.add(oid)
+                                continue
                         if oid in active: continue
                         code,result=c.post(f"/api/riders/{rid}/offers/{oid_offer}/accept",rider,{})
                         if not ok(code):
@@ -187,9 +192,11 @@ def main():
         if not ok(code): failure("verify",code,body);return
         observed=body.get("rider_id",body.get("riderId"))
         with lock:
-            if observed and oid in assigned and str(observed)!=assigned[oid]:
+            if observed and str(observed) in {r["id"] for r in riders}: authoritative_assigned.add(oid)
+            if body.get("status")=="DELIVERED": authoritative_delivered.add(oid)
+            if not observed or oid not in assigned or str(observed)!=assigned[oid]:
                 violations.append(f"GET rider differs from accepted rider on {oid}")
-            if oid in delivered and body.get("status")!="DELIVERED":
+            if body.get("status")!="DELIVERED":
                 violations.append(f"GET status not DELIVERED on {oid}")
     with ThreadPoolExecutor(max_workers=args.create_workers) as checks:
         list(checks.map(verify,created.items()))
@@ -199,8 +206,9 @@ def main():
             "delivered":len(delivered),"creation_elapsed_seconds":round(create_elapsed,2),
             "total_elapsed_seconds":round(time.monotonic()-started,2),
             "p95_dispatch_seconds":round(times[min(len(times)-1,math.ceil(.95*len(times))-1)],3) if times else None,
+            "authoritative_assigned":len(authoritative_assigned),"authoritative_delivered":len(authoritative_delivered),"foreign_offers_ignored":len(foreign_offers),
             "violations":violations,"error_count":len(errors),"first_errors":errors[:10],"request_metrics":c.report()}
     print(json.dumps(report,indent=2))
-    return int(bool(violations or errors or len(delivered)!=args.orders or create_elapsed>args.seconds+5))
+    return int(bool(violations or errors or foreign_offers or len(delivered)!=args.orders or len(authoritative_delivered)!=args.orders or len(authoritative_assigned)!=args.orders or create_elapsed>args.seconds+5))
 if __name__=="__main__":
     raise SystemExit(main())
