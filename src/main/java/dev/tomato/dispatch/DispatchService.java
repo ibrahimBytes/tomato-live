@@ -31,7 +31,7 @@ public class DispatchService {
     private record Candidate(UUID id, double distanceKm) {}
     private record Reservation(int capacity,int active,double latitude,double longitude) {}
 
-    private record TimedOffer(OfferSummary summary, Instant expiresAt) {}
+    private record TimedOffer(OfferSummary summary, long deadlineNanos) {}
     private record OfferProjection(Map<UUID,List<TimedOffer>> byRider, long refreshedAtNanos) {}
     private volatile OfferProjection offerProjection = new OfferProjection(Map.of(), 0);
     private final java.util.concurrent.atomic.AtomicBoolean refreshingOffers = new java.util.concurrent.atomic.AtomicBoolean();
@@ -49,15 +49,21 @@ public class DispatchService {
         long started=System.nanoTime();
         var grouped=new java.util.HashMap<UUID,List<TimedOffer>>();
         jdbc.query("""
-            SELECT f.rider_id,f.id,f.order_id,f.expires_at FROM offers f JOIN orders o ON o.id=f.order_id
+            SELECT f.rider_id,f.id,f.order_id,
+                   EXTRACT(EPOCH FROM f.expires_at-clock_timestamp()) AS seconds_remaining
+            FROM offers f JOIN orders o ON o.id=f.order_id
             WHERE f.status='PENDING' AND f.expires_at>clock_timestamp()
               AND o.status='READY' AND o.rider_id IS NULL
             ORDER BY f.expires_at,f.id
             """, rs -> {
                 UUID rider=rs.getObject("rider_id",UUID.class);
                 var summary=new OfferSummary(rs.getObject("id",UUID.class),rs.getObject("order_id",UUID.class));
-                grouped.computeIfAbsent(rider,k->new ArrayList<>()).add(
-                    new TimedOffer(summary,rs.getTimestamp("expires_at").toInstant()));
+                // Convert DB-clock expiry to a conservative monotonic deadline.
+                // Using query start (not response time) cannot extend an offer
+                // because of transport/pool waits or system clock skew.
+                long remaining=(long)(rs.getDouble("seconds_remaining")*1_000_000_000L);
+                if (remaining>0) grouped.computeIfAbsent(rider,k->new ArrayList<>()).add(
+                    new TimedOffer(summary,started+remaining));
             });
         grouped.replaceAll((rider,offers)->List.copyOf(offers));
         offerProjection=new OfferProjection(Map.copyOf(grouped),started);
@@ -75,8 +81,8 @@ public class DispatchService {
         // The scheduler refreshes this snapshot, including after transient DB failures.
         var offers=current.byRider().get(riderId);
         if (offers == null || offers.isEmpty()) return List.of();
-        Instant now=Instant.now();
-        return offers.stream().filter(o->now.isBefore(o.expiresAt())).map(TimedOffer::summary).toList();
+        long now=System.nanoTime();
+        return offers.stream().filter(o->o.deadlineNanos()-now>0).map(TimedOffer::summary).toList();
     }
 
     /** Atomic claim: every writer takes locks in order -> offers -> rider. */
