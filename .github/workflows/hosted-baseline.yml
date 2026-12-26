@@ -1,0 +1,54 @@
+name: Hosted staged verification
+on:
+  push:
+    branches:
+      - verification/hosted-baseline-75a94
+permissions:
+  contents: read
+concurrency:
+  group: tomato-live-hosted-baseline
+  cancel-in-progress: false
+jobs:
+  hosted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BASE: https://tomato-live-u7b4.onrender.com
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify liveness and mandatory smoke (before)
+        run: |
+          mkdir -p reports
+          set -o pipefail
+          curl -fsS --max-time 60 "$BASE/actuator/health/liveness" | tee reports/liveness-before.json
+          curl -fsS --max-time 60 "$BASE/actuator/health" | tee reports/health-before.json
+          python3 -u scripts/hosted_baseline_smoke.py --base-url "$BASE" --lat 9.98 --lng 76.28 | tee reports/smoke-before.log
+      - name: Stage 10 riders 30 orders 30 seconds
+        run: |
+          set -o pipefail
+          python3 -u scripts/hosted_baseline.py --base-url "$BASE" --riders 10 --orders 30 --seconds 30 --lat 10.79 --lng 78.70 | tee reports/stage10.json
+      - name: Stage 25 riders 75 orders 45 seconds
+        run: |
+          set -o pipefail
+          python3 -u scripts/hosted_baseline.py --base-url "$BASE" --riders 25 --orders 75 --seconds 45 --lat 15.82 --lng 78.04 | tee reports/stage25.json
+      - name: Stage 50 riders 150 orders 75 seconds
+        run: |
+          set -o pipefail
+          python3 -u scripts/hosted_baseline.py --base-url "$BASE" --riders 50 --orders 150 --seconds 75 --lat 17.39 --lng 78.49 | tee reports/stage50.json
+      - name: Exact final target 100 riders 300 orders 120 seconds
+        run: |
+          set -o pipefail
+          python3 -u scripts/hosted_baseline.py --base-url "$BASE" --riders 100 --orders 300 --seconds 120 --lat 19.08 --lng 72.88 | tee reports/stage100.json
+      - name: Verify health and mandatory smoke (after)
+        if: always()
+        run: |
+          mkdir -p reports
+          set -o pipefail
+          curl -fsS --max-time 60 "$BASE/actuator/health/liveness" | tee reports/liveness-after.json
+          curl -fsS --max-time 60 "$BASE/actuator/health" | tee reports/health-after.json
+          python3 -u scripts/hosted_baseline_smoke.py --base-url "$BASE" --lat 22.57 --lng 88.36 | tee reports/smoke-after.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hosted-baseline-reports
+          path: reports/
