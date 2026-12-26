@@ -1,5 +1,11 @@
 target/
 .env
+.env.local
+.env.*
+!.env.example
+.neon/
+.neonctl/
+.render/
 *.log
 .idea/
 .vscode/
