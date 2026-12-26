@@ -1,0 +1,37 @@
+name: Hosted API verification
+on:
+  push:
+    branches: [verification/live]
+    paths: ['.github/workflows/hosted-verification.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hosted-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      BASE_URL: https://tomato-live-u7b4.onrender.com
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for healthy service
+        run: curl --fail --silent --show-error --retry 6 --retry-delay 10 --max-time 90 "$BASE_URL/actuator/health"
+      - name: Hosted contract smoke checks
+        id: smoke
+        run: |
+          set -o pipefail
+          timeout 240s python3 scripts/live_smoke.py --base-url "$BASE_URL" | tee hosted-smoke.log
+      - name: 100 riders and 300 orders in 120 seconds
+        if: ${{ always() }}
+        run: |
+          set -o pipefail
+          timeout 480s python3 scripts/simulator.py --base-url "$BASE_URL" --riders 100 --orders 300 --seconds 120 --drain-seconds 90 | tee hosted-load.json
+      - name: Preserve measured results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hosted-verification
+          path: |
+            hosted-smoke.log
+            hosted-load.json
+          if-no-files-found: ignore
