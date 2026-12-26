@@ -1,9 +1,8 @@
 FROM maven:3.9.11-eclipse-temurin-21 AS build
 WORKDIR /build
-COPY pom.xml .
-RUN mvn -B dependency:go-offline
+COPY pom.xml maven-settings.xml ./
 COPY src ./src
-RUN mvn -B -DskipTests package
+RUN mvn -B -ntp -s /build/maven-settings.xml -DskipTests package
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 COPY --from=build /build/target/tomato-live-0.1.0.jar /app/app.jar
