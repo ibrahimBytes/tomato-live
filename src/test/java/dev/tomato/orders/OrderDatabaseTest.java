@@ -79,6 +79,57 @@ class OrderDatabaseTest {
         assertEquals(0,db.queryForObject("SELECT active_count FROM riders WHERE id=?",Integer.class,rider));
     }
 
+    @Test void simultaneousReplayedPaymentAndDifferentOrderEventConflict() throws Exception {
+        UUID id=transaction(()->service.create(c,"first",input("9"))).order().id();
+        UUID other=transaction(()->service.create(c,"other",input("9"))).order().id();
+        String event="shared-"+id;
+        var start=new CountDownLatch(1);
+        var executor=Executors.newFixedThreadPool(2);
+        Callable<OrderService.PaymentResult> pay=()->{start.await(); return transaction(()->service.succeedPayment(event,id,new BigDecimal("9")));};
+        try {
+            var a=executor.submit(pay); var b=executor.submit(pay);
+            start.countDown();
+            assertNotEquals(a.get(10,TimeUnit.SECONDS).duplicate(),b.get(10,TimeUnit.SECONDS).duplicate());
+            assertTrue(service.get(c,id).paid());
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM payment_events WHERE event_id=?",Integer.class,event));
+            assertThrows(ApiException.class,()->transaction(()->service.succeedPayment(event,other,new BigDecimal("9"))));
+            assertFalse(service.get(c,other).paid());
+        } finally { executor.shutdownNow(); }
+    }
+
+    @Test void readyAndPaymentRollbackTogetherWithTheirDependentRows() {
+        UUID id=transaction(()->service.create(c,"rollback",input("10"))).order().id();
+        String event="rollback-"+id;
+        assertThrows(IllegalStateException.class,()->transaction(()->{
+            service.succeedPayment(event,id,new BigDecimal("10"));
+            throw new IllegalStateException("force rollback");
+        }));
+        assertFalse(service.get(c,id).paid());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM payment_events WHERE event_id=?",Integer.class,event));
+        transaction(()->service.succeedPayment(event,id,new BigDecimal("10")));
+        transaction(()->service.changeStatus(r,id,"ACCEPTED"));
+        assertThrows(IllegalStateException.class,()->transaction(()->{
+            service.changeStatus(r,id,"READY");
+            throw new IllegalStateException("force rollback");
+        }));
+        assertEquals("ACCEPTED",service.get(c,id).status());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM dispatch_jobs WHERE order_id=?",Integer.class,id));
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM event_outbox WHERE order_id=?",Integer.class,id));
+        assertEquals("READY",transaction(()->service.changeStatus(r,id,"READY")).status());
+        assertEquals(1,db.queryForObject("SELECT count(*) FROM dispatch_jobs WHERE order_id=?",Integer.class,id));
+        assertEquals(1,db.queryForObject("SELECT count(*) FROM event_outbox WHERE order_id=?",Integer.class,id));
+    }
+
+    @Test void invalidRestaurantDoesNotChangeExistingIdempotencyConflict() {
+        UUID id=transaction(()->service.create(c,"key",input("1"))).order().id();
+        var invalid=new OrderInput(UUID.randomUUID(),new BigDecimal("1.00"),13,79,13.1,79.1);
+        var invalidFresh=assertThrows(ApiException.class,()->transaction(()->service.create(c,"new",invalid)));
+        assertEquals(400,invalidFresh.status().value());
+        var conflict=assertThrows(ApiException.class,()->transaction(()->service.create(c,"key",invalid)));
+        assertEquals(409,conflict.status().value());
+        assertEquals(id,transaction(()->service.create(c,"key",input("1"))).order().id());
+    }
+
     @Test void cannotReadOrMutateAnotherCustomersOrder() {
         UUID id=transaction(()->service.create(c,"key",input("1"))).order().id();
         Actor stranger=new Actor(UUID.randomUUID(),"CUSTOMER");

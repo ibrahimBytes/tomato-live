@@ -7,7 +7,6 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import java.util.UUID;
-import java.util.Objects;
 import java.time.OffsetDateTime;
 import java.math.BigDecimal;
 
@@ -32,22 +31,22 @@ public class OrderService {
         if (key == null || key.isBlank() || key.length() > 200)
             throw ApiException.badRequest("Idempotency-Key is required and must be at most 200 characters");
         String hash = input.requestHash();
-        // A unique index arbitrates concurrent requests. The loser observes the committed row.
-        var existing = db.query("SELECT * FROM orders WHERE customer_id=? AND idempotency_key=?", MAPPER, actor.id(), key);
-        if (!existing.isEmpty()) return reused(existing.getFirst(), hash);
-        Boolean restaurantValid = db.queryForObject("SELECT EXISTS(SELECT 1 FROM actors WHERE id=? AND role='RESTAURANT')",
-                Boolean.class, input.restaurantId());
-        if (!Boolean.TRUE.equals(restaurantValid)) throw ApiException.badRequest("Unknown restaurant");
+        // One round trip for a fresh order: validate restaurant, insert and return the row.
+        // The unique index arbitrates concurrent requests. A separate SELECT on conflict
+        // sees the winning committed row even when the INSERT snapshot did not.
         UUID id = UUID.randomUUID();
-        int inserted = db.update("""
+        var inserted = db.query("""
               INSERT INTO orders(id,customer_id,restaurant_id,idempotency_key,request_hash,status,total,pickup_lat,pickup_lng,drop_lat,drop_lng)
-              VALUES(?,?,?,?,?,'PLACED',?,?,?,?,?) ON CONFLICT(customer_id,idempotency_key) DO NOTHING
-              """, id, actor.id(), input.restaurantId(), key, hash, input.total(), input.pickupLat(),
-              input.pickupLng(), input.dropLat(), input.dropLng());
-        if (inserted == 1) return new Created(find(id, false), true);
-        OrderRecord winner = db.queryForObject("SELECT * FROM orders WHERE customer_id=? AND idempotency_key=?",
+              SELECT ?,?,?,?,?,'PLACED',?,?,?,?,?
+              WHERE EXISTS(SELECT 1 FROM actors WHERE id=? AND role='RESTAURANT')
+              ON CONFLICT(customer_id,idempotency_key) DO NOTHING RETURNING *
+              """, MAPPER, id, actor.id(), input.restaurantId(), key, hash, input.total(), input.pickupLat(),
+              input.pickupLng(), input.dropLat(), input.dropLng(), input.restaurantId());
+        if (!inserted.isEmpty()) return new Created(inserted.getFirst(), true);
+        var existing = db.query("SELECT * FROM orders WHERE customer_id=? AND idempotency_key=?",
                 MAPPER, actor.id(), key);
-        return reused(Objects.requireNonNull(winner), hash);
+        if (!existing.isEmpty()) return reused(existing.getFirst(), hash);
+        throw ApiException.badRequest("Unknown restaurant");
     }
 
     private Created reused(OrderRecord existing, String hash) {
@@ -91,12 +90,26 @@ public class OrderService {
             int count = db.update("UPDATE riders SET active_count=active_count-1 WHERE id=? AND active_count>0", order.riderId());
             if (count != 1) throw ApiException.conflict("Rider capacity state inconsistent");
         }
-        db.update("UPDATE orders SET status=?,updated_at=clock_timestamp() WHERE id=?", target.name(), id);
         if (target == OrderState.READY) {
-            db.update("INSERT INTO dispatch_jobs(order_id,run_after) VALUES(?,clock_timestamp()) ON CONFLICT(order_id) DO NOTHING", id);
-            db.update("INSERT INTO event_outbox(kind,order_id) VALUES('ORDER_READY',?)", id);
+            // Keep the queue and outbox atomic with the transition. Both writes depend
+            // on the one locked order returned by UPDATE, not on another round trip.
+            return db.queryForObject("""
+                    WITH changed AS (
+                        UPDATE orders SET status='READY',updated_at=clock_timestamp()
+                        WHERE id=? RETURNING *
+                    ), queued AS (
+                        INSERT INTO dispatch_jobs(order_id,run_after)
+                        SELECT id,clock_timestamp() FROM changed
+                        ON CONFLICT(order_id) DO NOTHING
+                    ), event AS (
+                        INSERT INTO event_outbox(kind,order_id)
+                        SELECT 'ORDER_READY',id FROM changed
+                    )
+                    SELECT * FROM changed
+                    """, MAPPER, id);
         }
-        return find(id, false);
+        return db.queryForObject("UPDATE orders SET status=?,updated_at=clock_timestamp() WHERE id=? RETURNING *",
+                MAPPER, target.name(), id);
     }
 
     private void authorizeTransition(Actor actor, OrderRecord order, OrderState target) {
@@ -122,22 +135,31 @@ public class OrderService {
     public PaymentResult succeedPayment(String eventId, UUID orderId, BigDecimal amount) {
         OrderRecord order = find(orderId, true);
         if (amount.compareTo(order.total()) != 0) throw ApiException.badRequest("Payment amount does not match order");
+        if (!order.status().equals("CANCELLED")) {
+            // New event and payment mutation are one statement in this order-first
+            // transaction. Only the successful unique event INSERT can mark it paid.
+            Boolean inserted = db.queryForObject("""
+                    WITH event AS (
+                        INSERT INTO payment_events(event_id,order_id) VALUES(?,?)
+                        ON CONFLICT(event_id) DO NOTHING RETURNING order_id
+                    ), paid AS (
+                        UPDATE orders SET paid=true,updated_at=clock_timestamp()
+                        WHERE id IN (SELECT order_id FROM event) AND NOT paid
+                    )
+                    SELECT EXISTS(SELECT 1 FROM event)
+                    """, Boolean.class, eventId, orderId);
+            if (Boolean.TRUE.equals(inserted)) return new PaymentResult(orderId, false);
+        }
+        // A fresh statement sees any conflicting transaction's committed event.
+        // Cancelled orders still allow a previously processed same-order replay,
+        // but must not record a new event or change payment state.
         var existing = db.query("SELECT order_id FROM payment_events WHERE event_id=?",
                 (rs,i)->rs.getObject("order_id",UUID.class), eventId);
         if (!existing.isEmpty()) {
             if (!orderId.equals(existing.getFirst())) throw ApiException.conflict("Event ID reused for different order");
             return new PaymentResult(orderId, true);
         }
-        if (order.status().equals("CANCELLED")) throw ApiException.conflict("Cannot pay a cancelled order");
-        int inserted = db.update("INSERT INTO payment_events(event_id,order_id) VALUES(?,?) ON CONFLICT(event_id) DO NOTHING",
-                eventId, orderId);
-        if (inserted == 0) {
-            UUID prior = db.queryForObject("SELECT order_id FROM payment_events WHERE event_id=?", UUID.class, eventId);
-            if (!orderId.equals(prior)) throw ApiException.conflict("Event ID reused for different order");
-            return new PaymentResult(orderId, true);
-        }
-        if (!order.paid()) db.update("UPDATE orders SET paid=true,updated_at=clock_timestamp() WHERE id=?", orderId);
-        return new PaymentResult(orderId, false);
+        throw ApiException.conflict("Cannot pay a cancelled order");
     }
 
     public record PaymentResult(UUID orderId, boolean duplicate) {}
