@@ -71,27 +71,26 @@ public class DispatchService {
         // A briefly stale offer may be refused by accept(); expired offers are
         // filtered on read and the projection is never used to reserve capacity.
         var current=offerProjection;
-        if (current.refreshedAtNanos()==0 ||
-                System.nanoTime()-current.refreshedAtNanos()>java.util.concurrent.TimeUnit.SECONDS.toNanos(3)) {
-            refreshOfferProjection(); // single-flight; no per-rider DB stampede
-            current=offerProjection;
-        }
+        // Discovery must not borrow a DB connection from customer/order writes.
+        // The scheduler refreshes this snapshot, including after transient DB failures.
+        var offers=current.byRider().get(riderId);
+        if (offers == null || offers.isEmpty()) return List.of();
         Instant now=Instant.now();
-        return current.byRider().getOrDefault(riderId,List.of()).stream()
-            .filter(o->now.isBefore(o.expiresAt())).map(TimedOffer::summary).toList();
+        return offers.stream().filter(o->now.isBefore(o.expiresAt())).map(TimedOffer::summary).toList();
     }
 
     /** Atomic claim: every writer takes locks in order -> offers -> rider. */
     @Transactional
     public Map<String,Object> accept(UUID riderId, UUID offerId) {
-        var found = jdbc.query("SELECT order_id FROM offers WHERE id=? AND rider_id=?",
-                (rs,n) -> rs.getObject(1, UUID.class), offerId, riderId);
-        if (found.isEmpty()) throw ApiException.notFound("Offer not found");
-        UUID orderId = found.getFirst();
-        var orders = jdbc.query("SELECT status,rider_id FROM orders WHERE id=? FOR UPDATE",
-                (rs,n) -> new Order(orderId,rs.getString("status"),rs.getObject("rider_id",UUID.class),0,0),orderId);
-        if (orders.isEmpty()) throw ApiException.notFound("Order not found");
+        var orders = jdbc.query("""
+                SELECT o.id,o.status,o.rider_id FROM orders o
+                WHERE o.id=(SELECT order_id FROM offers WHERE id=? AND rider_id=?)
+                FOR UPDATE OF o
+                """, (rs,n) -> new Order(rs.getObject("id",UUID.class),rs.getString("status"),
+                    rs.getObject("rider_id",UUID.class),0,0),offerId,riderId);
+        if (orders.isEmpty()) throw ApiException.notFound("Offer not found");
         Order order = orders.getFirst();
+        UUID orderId = order.id();
         var offers = jdbc.query("""
                 SELECT status, expires_at > clock_timestamp() AS valid
                 FROM offers WHERE id=? AND order_id=? AND rider_id=? FOR UPDATE
@@ -111,18 +110,27 @@ public class DispatchService {
                 """, riderId);
         if (reserved != 1) throw ApiException.conflict("Rider is offline or at capacity");
         // Re-check expiry after potentially waiting for the rider's row lock.
-        int claimed = jdbc.update("""
-                UPDATE offers SET status='ACCEPTED'
-                WHERE id=? AND status='PENDING' AND expires_at>clock_timestamp()
-                """, offerId);
-        if (claimed != 1) throw ApiException.conflict("Offer expired");
-        int assigned = jdbc.update("""
-                UPDATE orders SET rider_id=?,updated_at=clock_timestamp()
-                WHERE id=? AND status='READY' AND rider_id IS NULL
-                """, riderId,orderId);
-        if (assigned != 1) throw ApiException.conflict("Order already assigned");
-        jdbc.update("DELETE FROM dispatch_jobs WHERE order_id=?", orderId);
-        jdbc.update("INSERT INTO event_outbox(kind,order_id) VALUES ('RIDER_ASSIGNED',?)", orderId);
+        // All business rows are already locked. Data-modifying CTEs execute only
+        // when the previous RETURNING row exists; a failed claim rolls back capacity.
+        int assigned = jdbc.queryForObject("""
+                WITH claimed AS (
+                    UPDATE offers SET status='ACCEPTED'
+                    WHERE id=? AND status='PENDING' AND expires_at>clock_timestamp()
+                    RETURNING order_id
+                ), assigned AS (
+                    UPDATE orders SET rider_id=?,updated_at=clock_timestamp()
+                    WHERE id=(SELECT order_id FROM claimed)
+                      AND status='READY' AND rider_id IS NULL
+                    RETURNING id
+                ), removed AS (
+                    DELETE FROM dispatch_jobs WHERE order_id IN (SELECT id FROM assigned)
+                ), emitted AS (
+                    INSERT INTO event_outbox(kind,order_id)
+                    SELECT 'RIDER_ASSIGNED',id FROM assigned
+                )
+                SELECT count(*) FROM assigned
+                """, Integer.class,offerId,riderId);
+        if (assigned != 1) throw ApiException.conflict("Offer expired or order already assigned");
         return accepted(offerId,orderId,riderId);
     }
 
@@ -135,6 +143,21 @@ public class DispatchService {
                 SELECT order_id FROM dispatch_jobs WHERE run_after<=clock_timestamp()
                 ORDER BY run_after,order_id LIMIT ?
                 """,(rs,n)->rs.getObject(1,UUID.class),limit);
+    }
+
+    public record DueOrder(UUID id,double lat,double lng) {}
+    /** Batch snapshot; the transactional dispatch path always rechecks due/state. */
+    public List<DueOrder> dueOrdersWithLocations(int limit) {
+        return jdbc.query("""
+                SELECT o.id,o.pickup_lat,o.pickup_lng FROM dispatch_jobs j
+                JOIN orders o ON o.id=j.order_id
+                WHERE j.run_after<=clock_timestamp() ORDER BY j.run_after,j.order_id LIMIT ?
+                """,(rs,n)->new DueOrder(rs.getObject("id",UUID.class),
+                  rs.getDouble("pickup_lat"),rs.getDouble("pickup_lng")),limit);
+    }
+
+    public List<UUID> nearbyHints(DueOrder order) {
+        return locations.nearby(order.lat(),order.lng(),radiusKm);
     }
 
     /** Read hints before taking the order lock; Redis failure cannot hold a business lock. */
@@ -223,14 +246,17 @@ public class DispatchService {
             if (cap.active()+reserved>=cap.capacity()) continue;
             UUID offerId=UUID.randomUUID();
             jdbc.update("""
-                    INSERT INTO offers(id,order_id,rider_id,expires_at,status)
-                    VALUES (?,?,?,clock_timestamp()+interval '30 seconds','PENDING')
+                    WITH offered AS (
+                        INSERT INTO offers(id,order_id,rider_id,expires_at,status)
+                        VALUES (?,?,?,clock_timestamp()+interval '30 seconds','PENDING')
+                        RETURNING order_id,expires_at
+                    ), rescheduled AS (
+                        UPDATE dispatch_jobs j SET run_after=offered.expires_at
+                        FROM offered WHERE j.order_id=offered.order_id
+                    )
+                    INSERT INTO event_outbox(kind,order_id)
+                    SELECT 'OFFER_CREATED',order_id FROM offered
                     """,offerId,id,c.id());
-            jdbc.update("""
-                    UPDATE dispatch_jobs SET run_after=(SELECT expires_at FROM offers WHERE id=?)
-                    WHERE order_id=?
-                    """,offerId,id);
-            jdbc.update("INSERT INTO event_outbox(kind,order_id) VALUES ('OFFER_CREATED',?)",id);
             return;
         }
         reschedule(id,1);
