@@ -39,3 +39,7 @@ Tracking subscriptions authorize the customer at connection time. Read shared sn
 ## Tradeoffs / future work
 
 The durable DB queue is deliberately retained even with Redis Streams. It prevents relying on a volatile cache for business invariants, at the cost of polling and duplicate wakeups. Improve at higher scale with sharded dispatch, a more sophisticated geospatial index, outbox retention/compaction, streaming fanout, rate limits on public eval routes, production identity provider, metrics dashboards, and measured road ETA. No real billing/payment data is supported in the evaluation environment. Free hosting may sleep or have quotas; availability through January 31 cannot be promised without monitoring and appropriate service limits.
+
+## Offer discovery under burst traffic
+
+A shared in-process, read-only projection refreshes pending offers from PostgreSQL every 350 ms, replacing two database queries on every rider poll. Its freshness is bounded, with single-flight refresh on startup or after 3 seconds, retaining only nonexpired cached entries on transient failures. Offer expiry is filtered on read; acceptance never trusts the projection and still locks authoritative rows. This trades a short discovery delay for far lower database connection pressure. The free single-container deployment caps JVM heap/native thread overhead and Redis memory; these are operational constraints, not changes to business invariants.

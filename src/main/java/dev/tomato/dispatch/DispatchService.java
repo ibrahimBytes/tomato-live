@@ -31,15 +31,54 @@ public class DispatchService {
     private record Candidate(UUID id, double distanceKm) {}
     private record Reservation(int capacity,int active,double latitude,double longitude) {}
 
-    public List<OfferSummary> riderOffers(UUID riderId) {
-        if (jdbc.queryForObject("SELECT count(*) FROM riders WHERE id=?", Integer.class, riderId) == 0)
-            throw ApiException.notFound("Rider not found");
-        return jdbc.query("""
-            SELECT f.id,f.order_id FROM offers f JOIN orders o ON o.id=f.order_id
-            WHERE f.rider_id=? AND f.status='PENDING' AND f.expires_at>clock_timestamp()
+    private record TimedOffer(OfferSummary summary, Instant expiresAt) {}
+    private record OfferProjection(Map<UUID,List<TimedOffer>> byRider, long refreshedAtNanos) {}
+    private volatile OfferProjection offerProjection = new OfferProjection(Map.of(), 0);
+    private final java.util.concurrent.atomic.AtomicBoolean refreshingOffers = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DispatchService.class);
+
+    /**
+     * One bounded, read-only query replaces per-rider polling queries. The
+     * projection is only a discovery hint: acceptance still uses locked,
+     * authoritative PostgreSQL rows and checks the database clock.
+     */
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelayString="${tomato.offer-snapshot-ms:350}")
+    public void refreshOfferProjection() {
+        if (!refreshingOffers.compareAndSet(false,true)) return;
+        try {
+        long started=System.nanoTime();
+        var grouped=new java.util.HashMap<UUID,List<TimedOffer>>();
+        jdbc.query("""
+            SELECT f.rider_id,f.id,f.order_id,f.expires_at FROM offers f JOIN orders o ON o.id=f.order_id
+            WHERE f.status='PENDING' AND f.expires_at>clock_timestamp()
               AND o.status='READY' AND o.rider_id IS NULL
             ORDER BY f.expires_at,f.id
-            """, (rs,n) -> new OfferSummary(rs.getObject("id", UUID.class), rs.getObject("order_id", UUID.class)), riderId);
+            """, rs -> {
+                UUID rider=rs.getObject("rider_id",UUID.class);
+                var summary=new OfferSummary(rs.getObject("id",UUID.class),rs.getObject("order_id",UUID.class));
+                grouped.computeIfAbsent(rider,k->new ArrayList<>()).add(
+                    new TimedOffer(summary,rs.getTimestamp("expires_at").toInstant()));
+            });
+        grouped.replaceAll((rider,offers)->List.copyOf(offers));
+        offerProjection=new OfferProjection(Map.copyOf(grouped),started);
+        } catch (org.springframework.dao.DataAccessException e) {
+            LOG.warn("Offer projection temporarily stale: {}",e.getClass().getSimpleName());
+        } finally { refreshingOffers.set(false); }
+    }
+
+    public List<OfferSummary> riderOffers(UUID riderId) {
+        // Authentication already binds the requested ID to a signed rider token.
+        // A briefly stale offer may be refused by accept(); expired offers are
+        // filtered on read and the projection is never used to reserve capacity.
+        var current=offerProjection;
+        if (current.refreshedAtNanos()==0 ||
+                System.nanoTime()-current.refreshedAtNanos()>java.util.concurrent.TimeUnit.SECONDS.toNanos(3)) {
+            refreshOfferProjection(); // single-flight; no per-rider DB stampede
+            current=offerProjection;
+        }
+        Instant now=Instant.now();
+        return current.byRider().getOrDefault(riderId,List.of()).stream()
+            .filter(o->now.isBefore(o.expiresAt())).map(TimedOffer::summary).toList();
     }
 
     /** Atomic claim: every writer takes locks in order -> offers -> rider. */
