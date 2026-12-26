@@ -1,0 +1,45 @@
+server:
+  port: ${PORT:8080}
+  error:
+    include-message: never
+spring:
+  application:
+    name: tomato-live
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/tomato}
+    username: ${DATABASE_USER:tomato}
+    password: ${DATABASE_PASSWORD:tomato}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+  flyway:
+    enabled: true
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+      timeout: 2s
+  task:
+    scheduling:
+      pool:
+        size: 4
+  mvc:
+    async:
+      request-timeout: 0
+springdoc:
+  swagger-ui:
+    path: /docs
+  api-docs:
+    path: /v3/api-docs
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+tomato:
+  admin-bootstrap-secret: ${ADMIN_BOOTSTRAP_SECRET:}
+  jwt-secret: ${JWT_SECRET:dev-only-please-change-this-32-byte-secret}
+  eval-enabled: ${EVAL_ENABLED:false}
+  webhook-secret: ${WEBHOOK_SECRET:local-development-secret}
+  dispatch-radius-km: ${DISPATCH_RADIUS_KM:10}
+  ai-base-url: ${AI_BASE_URL:https://api.openai.com/v1}
+  ai-api-key: ${AI_API_KEY:}
+  ai-model: ${AI_MODEL:gpt-4.1-mini}
