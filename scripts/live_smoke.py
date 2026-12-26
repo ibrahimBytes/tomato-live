@@ -72,9 +72,10 @@ def main():
     with urllib.request.urlopen(req,timeout=20) as stream:
         def event():
             while True:
-                line=stream.readline().decode().strip()
+                raw_line=stream.readline()
+                if not raw_line: raise EOFError('SSE closed')
+                line=raw_line.decode().strip()
                 if line.startswith('data:'): return json.loads(line[5:].strip())
-                if not line and stream.closed: raise EOFError('SSE closed')
         initial=event(); assert initial['status']=='READY' and initial.get('rider_id')==assigned['id']
         print('PASS M5 SSE initial snapshot',flush=True)
         require(status(assigned,'PICKED_UP'),pass_ok,'M2 rider pickup')
@@ -86,8 +87,9 @@ def main():
         print('PASS M5 live status and ETA update',flush=True)
     support=require(c.post('/api/support/ask',buyer,{'order_id':oid,'question':'where is my order?'}),lambda code,d:ok(code) and d.get('status')=='PICKED_UP' and d.get('tool_used')=='get_order_status','M7 grounded support tool')
     require(c.post('/api/support/ask',other,{'order_id':oid,'question':'where is my order?'}),reject,'M7 ownership')
-    if args.require_model and not support.get('model_used'): raise AssertionError('AI provider did not execute a model tool call')
-    print('M7 actual_model_used:',support.get('model_used'),flush=True)
+    why=require(c.post('/api/support/ask',buyer,{'order_id':oid,'question':'why is it late?'}),lambda code,d:ok(code) and d.get('status')=='PICKED_UP' and d.get('delay_reason') is not None and d.get('tool_used')=='get_order_status','M7 grounded delay classification')
+    if args.require_model and not (support.get('model_used') and why.get('model_used')): raise AssertionError('AI provider did not execute a model tool call')
+    print('M7 actual_model_used:',support.get('model_used'),why.get('model_used'),flush=True)
     require(status(assigned,'DELIVERED'),pass_ok,'M2 rider delivery')
     require(status(assigned,'PICKED_UP'),reject,'M2 terminal state immutable')
     print('Smoke checks complete in',round(time.monotonic()-start,2),'seconds',flush=True)

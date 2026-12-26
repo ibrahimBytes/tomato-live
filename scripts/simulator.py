@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-LAT, LNG = 13.6288, 79.4192
+LAT, LNG = 17.385, 78.4867 # Separate synthetic city, same traffic pattern; isolates previous test jobs
 
 class Client:
     def __init__(self, base_url, secret):
