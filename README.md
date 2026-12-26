@@ -57,6 +57,21 @@ Testcontainers tests require a Docker-capable host. External integration tests a
 
 AI support uses a configured OpenAI-compatible model with a forced tool invocation and a server-side authoritative result. Set `AI_API_KEY`, `AI_BASE_URL`, and `AI_MODEL` for real calls. Without a key the same authenticated tool supplies facts via an explicitly marked deterministic fallback; this is not a live model test.
 
+## Measured load baseline (hosted, 26 December 2026)
+
+The following results are for **deployed baseline commit `75a94b7`**, not the newer optimization branch. The synthetic cohorts were isolated and independently checked through authenticated GET:
+
+| Riders / orders | Dispatch p95 |
+| --- | ---: |
+| 10 / 30 | 5.685 s |
+| 25 / 75 | 9.692 s |
+| 50 / 150 (corrected cohort) | 5.101 s |
+| 100 / 300 (corrected cohort) | 32.079 s |
+
+The full 100-rider / 300-order run scheduled arrivals over 120 seconds, completed READY by 124.48 s, and completed delivery and verification in 162.60 s. All 13,512 HTTP requests succeeded, with 300 deliveries independently verified by authenticated GET, zero observed assignment/capacity violations, no errors, and no foreign-cohort accepts. The free Render instance's 0.15 CPU allocation was saturated; memory peaked at 365 MiB of 512 MiB. After switching to the liveness health check, there were no restarts in this measured run. This is not a guarantee of 2-minute end-to-end completion or later availability.
+
+Evidence: [staged baseline run](https://github.com/ibrahimBytes/tomato-live/actions/runs/51955481310) and [corrected cohort run](https://github.com/ibrahimBytes/tomato-live/actions/runs/51956095270). The combined optimization branch reduces SQL round trips for dispatch, order creation/transitions and payment, coalesces Redis Stream wakeups, batches outbox acknowledgments, and keeps offer discovery DB-free on the request path. Its code passed CI (including real PostgreSQL/Redis race and expiry tests); hosted throughput for that variant is pending and must not be inferred from the baseline. The M7 hosted path remains a labeled factual fallback until a real model key is configured and tested. Free Render hosting has no guaranteed uptime through 31 January.
+
 ### AI assistance / walkthrough
 
 AI coding tools were used to implement modules, generate tests, review concurrency logic, and prepare docs. Human review of the implementation and independent walkthrough are required. This file does not attest that the participant personally verified any untested endpoint, deployment, or code. See [ARCHITECTURE.md](ARCHITECTURE.md) for the invariants and limitations.
