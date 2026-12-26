@@ -74,7 +74,18 @@ abstract class ApiContractChecks {
     record Actors(List<Actor> riders, Actor restaurant, Actor customer, Actor other) {}
 
     // Test suite is intentionally destructive to disposable DB tables only.
-    @BeforeEach void clean() { jdbc.execute("TRUNCATE actors CASCADE"); }
+    @BeforeEach void clean() throws InterruptedException {
+        // The live dispatch scheduler can be holding a row/table lock while the
+        // disposable test fixture requests a truncate. Retry only PostgreSQL's
+        // transient lock failure; this is test cleanup, not an API operation.
+        for (int attempt = 0; ; attempt++) {
+            try { jdbc.execute("TRUNCATE actors CASCADE"); return; }
+            catch (org.springframework.dao.PessimisticLockingFailureException ex) {
+                if (attempt >= 5) throw ex;
+                Thread.sleep(100L * (attempt + 1));
+            }
+        }
+    }
 
     @Test void apiDocumentationIncludesRequiredContracts() throws Exception {
         var docs=HTTP.send(HttpRequest.newBuilder(URI.create("http://localhost:"+port+"/docs"))

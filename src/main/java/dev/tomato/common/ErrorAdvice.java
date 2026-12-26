@@ -59,6 +59,12 @@ public class ErrorAdvice {
     public ResponseEntity<ApiError> unacceptableMedia(HttpMediaTypeNotAcceptableException e) {
         return response(HttpStatus.NOT_ACCEPTABLE,"NOT_ACCEPTABLE","Requested response type not supported");
     }
+    @ExceptionHandler(org.springframework.web.context.request.async.AsyncRequestNotUsableException.class)
+    public void disconnected(org.springframework.web.context.request.async.AsyncRequestNotUsableException e) {
+        // SSE clients reconnect by design. The response is already closed, so do
+        // not attempt to write a JSON error into the event stream.
+        log.debug("Asynchronous client disconnected");
+    }
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiError> unexpected(Exception e) {
         log.error("Request failed unexpectedly",e);
