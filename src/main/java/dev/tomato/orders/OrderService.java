@@ -2,6 +2,8 @@ package dev.tomato.orders;
 
 import dev.tomato.auth.Actor;
 import dev.tomato.common.ApiException;
+import dev.tomato.common.IdleWake;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
@@ -13,6 +15,7 @@ import java.math.BigDecimal;
 @Service
 public class OrderService {
     private final JdbcTemplate db;
+    @Autowired private IdleWake idleWake;
     public OrderService(JdbcTemplate db) { this.db = db; }
 
     private static final RowMapper<OrderRecord> MAPPER = (rs, i) -> new OrderRecord(
@@ -93,7 +96,7 @@ public class OrderService {
         if (target == OrderState.READY) {
             // Keep the queue and outbox atomic with the transition. Both writes depend
             // on the one locked order returned by UPDATE, not on another round trip.
-            return db.queryForObject("""
+            OrderRecord changed = db.queryForObject("""
                     WITH changed AS (
                         UPDATE orders SET status='READY',updated_at=clock_timestamp()
                         WHERE id=? RETURNING *
@@ -107,9 +110,17 @@ public class OrderService {
                     )
                     SELECT * FROM changed
                     """, MAPPER, id);
+            wakeAfterCommit();
+            return changed;
         }
-        return db.queryForObject("UPDATE orders SET status=?,updated_at=clock_timestamp() WHERE id=? RETURNING *",
+        OrderRecord changed = db.queryForObject("UPDATE orders SET status=?,updated_at=clock_timestamp() WHERE id=? RETURNING *",
                 MAPPER, target.name(), id);
+        if (target == OrderState.CANCELLED || target == OrderState.DELIVERED) wakeAfterCommit();
+        return changed;
+    }
+
+    private void wakeAfterCommit() {
+        if (idleWake != null) idleWake.afterCommit(); // direct DB test construction has no scheduler
     }
 
     private void authorizeTransition(Actor actor, OrderRecord order, OrderState target) {
