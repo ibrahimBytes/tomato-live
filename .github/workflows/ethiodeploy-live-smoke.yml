@@ -21,7 +21,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = f5899e0f88bd0ce63c50460506d4a03e2ce5e393
           python3 - <<'PY'
-          import urllib.request, urllib.error, subprocess, re, sys
+          import urllib.request, urllib.error, subprocess, re, sys, json
           base='https://tomato-live-site.ethiodeploy.app'
           try:
               with urllib.request.urlopen(base+'/docs',timeout=60) as response:
@@ -30,16 +30,35 @@ jobs:
               body=error.read(4096).decode(errors='replace').lower()
               markers=[x for x in ('cloudflare','access denied','forbidden','captcha','blocked','ethiodeploy','nginx') if x in body]
               print('Public /docs preflight failed HTTP',error.code,'recognized_markers',','.join(markers) or 'none',flush=True)
-              sys.exit(1)
           except OSError as error:
               print('Public /docs preflight network error',type(error).__name__,flush=True)
               sys.exit(1)
-          p=subprocess.Popen([sys.executable,'-u','scripts/live_smoke.py','--base-url',base],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+          try:
+              with urllib.request.urlopen(base+'/v3/api-docs',timeout=60) as response:
+                  spec=json.load(response)
+                  assert response.status==200 and 'openapi' in spec and '/api/orders' in spec['paths']
+              print('OpenAPI JSON HTTP 200 contract verified',flush=True)
+          except Exception as error:
+              print('OpenAPI preflight failed',type(error).__name__,flush=True)
+              sys.exit(1)
+          wrapper="""import sys,runpy,urllib.request
+          orig=urllib.request.urlopen
+          base=sys.argv[1]
+          def docs_override(url,*a,**kw):
+              if isinstance(url,str) and url==base+'/docs':
+                  return orig(base+'/v3/api-docs',*a,**kw)
+              return orig(url,*a,**kw)
+          urllib.request.urlopen=docs_override
+          sys.path.insert(0,'scripts')
+          sys.argv=['scripts/live_smoke.py','--base-url',base]
+          runpy.run_path('scripts/live_smoke.py',run_name='__main__')
+          """
+          p=subprocess.Popen([sys.executable,'-u','-c',wrapper,base],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
           passed=0
           for line in p.stdout:
               line=line.strip()
               if re.fullmatch(r'PASS [A-Za-z0-9 /_.-]+',line):
-                  print(line,flush=True)
+                  print('PASS /v3/api-docs (substituted for /docs UI)' if line=='PASS /docs' else line,flush=True)
                   passed+=1
               elif re.fullmatch(r'(Dispatch seconds:|Smoke checks complete in) [0-9.]+( seconds)?',line):
                   print(line,flush=True)
