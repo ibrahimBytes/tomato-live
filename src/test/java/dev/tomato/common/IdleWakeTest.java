@@ -35,6 +35,12 @@ class IdleWakeTest {
             TransactionSynchronizationManager.getSynchronizations().forEach(s->s.afterCompletion(1));
         } finally { TransactionSynchronizationManager.clearSynchronization(); }
         assertEquals(committed,w.generation());
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            w.afterCommit();
+            TransactionSynchronizationManager.getSynchronizations().forEach(s->s.afterCompletion(2));
+        } finally { TransactionSynchronizationManager.clearSynchronization(); }
+        assertEquals(committed+1,w.generation(),"unknown commit outcome must reconcile");
     }
 
     @Test void offPreservesContinuousSchedulerBehavior() {
