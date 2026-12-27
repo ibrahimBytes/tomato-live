@@ -1,0 +1,144 @@
+name: Constrained 256MiB Docker smoke
+on:
+  push:
+    branches: [perf/memory-256-smoke]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  constrained:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build exact app image
+        run: docker build -t tomato-constrained:smoke .
+      - name: Local isolated PostgreSQL and constrained app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            rc=$?
+            set +e
+            if [[ -n "${monitor_pid:-}" ]]; then kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null; fi
+            echo "=== Container state ==="
+            docker inspect --format 'running={{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} memory_limit={{.HostConfig.Memory}} cpu_nanos={{.HostConfig.NanoCpus}}' tomato-small
+            echo "=== Memory samples (Docker working set + cgroup peak bytes) ==="
+            cat /tmp/tomato-memory.log
+            echo "=== Last app logs ==="
+            docker logs --tail 180 tomato-small
+            docker rm -f tomato-small tomato-db >/dev/null 2>&1
+            docker network rm tomato-smoke-net >/dev/null 2>&1
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          : > /tmp/tomato-memory.log
+          docker network create tomato-smoke-net >/dev/null
+          docker run -d --name tomato-db --network tomato-smoke-net \
+            -e POSTGRES_DB=tomato -e POSTGRES_USER=tomato -e POSTGRES_PASSWORD=synthetic-ci-only postgres:17-alpine
+          for i in $(seq 1 90); do
+            if docker exec tomato-db pg_isready -U tomato -d tomato >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec tomato-db pg_isready -U tomato -d tomato
+          started=$(date +%s)
+          docker run -d --name tomato-small --network tomato-smoke-net -p 127.0.0.1:8080:8080 \
+            --memory=256m --memory-swap=256m --cpus=.25 --pids-limit=256 \
+            -e REDIS_EMBEDDED=true -e EVAL_ENABLED=true -e WEBHOOK_SECRET=whsec_aiopen_r2_test -e MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED=true \
+            -e JWT_SECRET=synthetic-ci-only-token-secret-at-least-32-bytes \
+            -e DATABASE_URL=jdbc:postgresql://tomato-db:5432/tomato -e DATABASE_USER=tomato -e DATABASE_PASSWORD=synthetic-ci-only \
+            -e IDLE_AWARE_ENABLED=true -e DB_MIN_IDLE=0 -e DB_POOL_SIZE=4 -e DB_KEEPALIVE_MS=0 -e DB_IDLE_TIMEOUT_MS=60000 \
+            -e HTTP_MAX_THREADS=12 -e JAVA_TOOL_OPTIONS="-Xms24m -Xmx88m -XX:+UseSerialGC -XX:ReservedCodeCacheSize=24m -XX:MaxMetaspaceSize=80m -XX:MaxDirectMemorySize=16m -XX:TieredStopAtLevel=1 -Dio.netty.allocator.numDirectArenas=1 -Dio.netty.allocator.numHeapArenas=1" \
+            tomato-constrained:smoke
+          (
+            while docker inspect --format '{{.State.Running}}' tomato-small 2>/dev/null | grep -q true; do
+              printf '%s ' "$(date +%s)" >> /tmp/tomato-memory.log
+              docker stats --no-stream --format '{{.MemUsage}} {{.CPUPerc}}' tomato-small >> /tmp/tomato-memory.log 2>/dev/null || true
+              docker exec tomato-small sh -c 'cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null' >> /tmp/tomato-memory.log 2>/dev/null || true
+              sleep 2
+            done
+          ) &
+          monitor_pid=$!
+          ready=false
+          for i in $(seq 1 240); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8080/actuator/health/liveness | grep -q '"UP"'; then ready=true; break; fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' tomato-small)" != true ]]; then break; fi
+            sleep 1
+          done
+          echo "startup_seconds=$(( $(date +%s)-started )) ready=$ready"
+          [[ "$ready" == true ]]
+          python3 - <<'PY'
+          import hashlib,hmac,json,time,urllib.request,urllib.error,uuid
+          base="http://127.0.0.1:8080"
+          count=0
+          def req(method,path,body=None,token=None,headers=None,raw=None):
+              global count
+              count+=1
+              h=dict(headers or {})
+              if token: h["Authorization"]="Bearer "+token
+              data=raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+              if data is not None: h["Content-Type"]="application/json"
+              request=urllib.request.Request(base+path,data=data,method=method,headers=h)
+              try:
+                  with urllib.request.urlopen(request,timeout=30) as response:
+                      b=response.read()
+                      return response.status,json.loads(b) if b else {}
+              except urllib.error.HTTPError as error:
+                  return error.code,error.read().decode()
+          def ok(pair):
+              assert 200<=pair[0]<300,pair
+              return pair[1]
+          # OpenAPI includes every contract; parse once.
+          spec=ok(req("GET","/v3/api-docs"))
+          for path in ("/api/orders","/api/orders/{id}/status","/api/riders/{id}/location","/api/riders/{id}/offers/{offerId}/accept","/api/orders/{id}","/api/orders/{id}/track","/api/eval/actors","/api/riders/{id}/offers","/api/payments/webhook","/api/support/ask"):
+              assert path in spec["paths"],path
+          near={"lat":13.6288,"lng":79.4192}
+          actors=ok(req("POST","/api/eval/actors",{"riders":2,"restaurants":1,"customers":2,"near":near,"rider_capacity":1}))
+          r1,r2=actors["riders"];restaurant=actors["restaurants"][0];customer,other=actors["customers"]
+          ok(req("POST",f"/api/riders/{r1['id']}/location",near,r1["token"]))
+          ok(req("POST",f"/api/riders/{r2['id']}/location",{"lat":13.66,"lng":79.4192},r2["token"]))
+          order={"restaurant_id":restaurant["id"],"total":125,"pickup":near,"dropoff":{"lat":13.64,"lng":79.42}}
+          idem={"Idempotency-Key":str(uuid.uuid4())}
+          assert req("POST","/api/orders",order,None,idem)[0]==401
+          first=ok(req("POST","/api/orders",order,customer["token"],idem));oid=first["id"]
+          assert ok(req("POST","/api/orders",order,customer["token"],idem))["id"]==oid
+          assert req("POST",f"/api/orders/{oid}/status",{"status":"ACCEPTED"},restaurant["token"])[0]>=400
+          raw=json.dumps({"id":str(uuid.uuid4()),"type":"payment.succeeded","data":{"order_id":oid,"amount":125}},separators=(",",":")).encode()
+          ts=str(int(time.time()));sig=hmac.new(b"whsec_aiopen_r2_test",ts.encode()+b"."+raw,hashlib.sha256).hexdigest()
+          assert req("POST","/api/payments/webhook",headers={"X-Signature":f"t={ts},v1={'0'*64}"},raw=raw)[0]>=400
+          ok(req("POST","/api/payments/webhook",headers={"X-Signature":f"t={ts},v1={sig}"},raw=raw))
+          for status in ("ACCEPTED","READY"):
+              ok(req("POST",f"/api/orders/{oid}/status",{"status":status},restaurant["token"]))
+          start=time.monotonic();offer=None
+          while time.monotonic()-start<30:
+              result=ok(req("GET",f"/api/riders/{r1['id']}/offers",token=r1["token"]))
+              offer=next((o for o in result["offers"] if o["order_id"]==oid),None)
+              if offer: break
+              time.sleep(.5)
+          assert offer,"nearest offer not discovered"
+          print("dispatch_discovery_seconds="+str(round(time.monotonic()-start,3)),flush=True)
+          accept_path=f"/api/riders/{r1['id']}/offers/{offer['offer_id']}/accept"
+          ok(req("POST",accept_path,{},r1["token"]))
+          ok(req("POST",accept_path,{},r1["token"]))
+          assert req("GET",f"/api/orders/{oid}",token=other["token"])[0]==403
+          snapshot=ok(req("GET",f"/api/orders/{oid}",token=customer["token"]));assert snapshot["status"]=="READY"
+          answer=ok(req("POST","/api/support/ask",{"order_id":oid,"question":"where is my order?"},customer["token"]))
+          assert answer["status"]=="READY" and answer["tool_used"]=="get_order_status"
+          # This isolated test intentionally has no provider key; no live-model claim.
+          sse=urllib.request.Request(base+f"/api/orders/{oid}/track",headers={"Authorization":"Bearer "+customer["token"],"Accept":"text/event-stream"})
+          with urllib.request.urlopen(sse,timeout=30) as response:
+              assert response.status==200 and "text/event-stream" in response.headers["Content-Type"]
+              for _ in range(12):
+                  line=response.readline().decode()
+                  if line.startswith("data:"):
+                      event=json.loads(line[5:]);assert event["id"]==oid and event["status"]=="READY";break
+              else: raise AssertionError("SSE snapshot absent")
+          for status in ("PICKED_UP","DELIVERED"):
+              ok(req("POST",f"/api/orders/{oid}/status",{"status":status},r1["token"]))
+          assert ok(req("GET",f"/api/orders/{oid}",token=customer["token"]))["status"]=="DELIVERED"
+          print(f"mandatory_contract_smoke=PASS http_calls={count+1} model_provider=fallback_only",flush=True)
+          PY
+          sleep 10
+          curl -fsS --max-time 10 http://127.0.0.1:8080/actuator/health/liveness
+          echo
+          echo "final_cgroup_peak_bytes=$(docker exec tomato-small sh -c 'cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null')"
