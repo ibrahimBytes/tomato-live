@@ -1,0 +1,118 @@
+name: Tomato exact Flyway migration
+on:
+  push:
+    branches: [ops/tomato-neon-migrate-f5899e0]
+    paths: [.github/workflows/tomato-neon-migrate.yml]
+permissions:
+  contents: read
+concurrency:
+  group: tomato-neon-exact-flyway-migration
+  cancel-in-progress: false
+jobs:
+  migrate:
+    if: github.repository == 'ibrahimBytes/tomato-live' && github.ref == 'refs/heads/ops/tomato-neon-migrate-f5899e0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f5899e0f88bd0ce63c50460506d4a03e2ce5e393
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Resolve exact runtime dependencies (no database credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f5899e0f88bd0ce63c50460506d4a03e2ce5e393
+          mvn -B -ntp -s maven-settings.xml -DincludeScope=runtime -Dmdep.outputFile=/tmp/tomato-migration-classpath dependency:build-classpath
+          python3 - <<'PY'
+          import os
+          paths=open("/tmp/tomato-migration-classpath").read().strip().split(os.pathsep)
+          names={os.path.basename(p) for p in paths}
+          expected={"flyway-core-11.7.2.jar", "flyway-database-postgresql-11.7.2.jar", "postgresql-42.7.8.jar"}
+          assert expected <= names, "Runtime migration dependencies do not match deployed app"
+          print("Exact Flyway 11.7.2 / PostgreSQL JDBC 42.7.8 verified")
+          PY
+      - name: Apply and validate exact Flyway history (sanitized results only)
+        shell: bash
+        env:
+          MIGRATION_DATABASE_URL: ${{ secrets.TOMATO_MIGRATION_DATABASE_URL }}
+          MIGRATION_DATABASE_USER: ${{ secrets.TOMATO_MIGRATION_DATABASE_USER }}
+          MIGRATION_DATABASE_PASSWORD: ${{ secrets.TOMATO_MIGRATION_DATABASE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cat > "$work/TomatoMigration.java" <<'JAVA'
+          import org.flywaydb.core.Flyway;
+          import java.sql.DriverManager;
+          import java.net.URI;
+          import java.nio.file.*;
+          import java.util.*;
+
+          class TomatoMigration {
+              static String required(String name) {
+                  String v=System.getenv(name);
+                  if(v==null || v.isBlank()) throw new IllegalArgumentException("Required secret unavailable");
+                  return v;
+              }
+              public static void main(String[] args) throws Exception {
+                  Path report=Path.of(args[0]);
+                  String stage="validate-secret-format";
+                  try {
+                      String url=required("MIGRATION_DATABASE_URL");
+                      String user=required("MIGRATION_DATABASE_USER");
+                      String password=required("MIGRATION_DATABASE_PASSWORD");
+                      if(!url.startsWith("jdbc:postgresql://")) throw new IllegalArgumentException("Invalid JDBC URL");
+                      URI parsed=URI.create(url.substring(5));
+                      String host=parsed.getHost();
+                      String query=Optional.ofNullable(parsed.getRawQuery()).orElse("").toLowerCase(Locale.ROOT);
+                      if(host==null || !host.endsWith(".neon.tech") || host.contains("-pooler") ||
+                         parsed.getUserInfo()!=null ||
+                         Arrays.stream(query.split("&")).anyMatch(s->s.startsWith("user=")||s.startsWith("password=")) ||
+                         Arrays.stream(query.split("&")).noneMatch(s->Set.of("sslmode=require","sslmode=verify-ca","sslmode=verify-full").contains(s))) {
+                          throw new IllegalArgumentException("Use direct Neon JDBC URL with TLS and separate secrets");
+                      }
+                      stage="flyway-migrate";
+                      Flyway flyway=Flyway.configure().dataSource(url,user,password)
+                          .locations("filesystem:src/main/resources/db/migration")
+                          .validateOnMigrate(true).load();
+                      int applied=flyway.migrate().migrationsExecuted;
+                      stage="flyway-validate";
+                      flyway.validate();
+                      stage="history-verify";
+                      Map<String,Boolean> rows=new HashMap<>();
+                      Map<String,Integer> checksums=new HashMap<>();
+                      try (var connection=DriverManager.getConnection(url,user,password);
+                           var statement=connection.prepareStatement(
+                               "SELECT version,success,checksum FROM flyway_schema_history WHERE version IN ('1','2') ORDER BY installed_rank");
+                           var results=statement.executeQuery()) {
+                          while(results.next()){
+                              String version=results.getString("version");
+                              int checksum=results.getInt("checksum");
+                              if(results.wasNull()) throw new IllegalStateException("Missing migration checksum");
+                              checksums.put(version,checksum);
+                              if(rows.put(version,results.getBoolean("success"))!=null)
+                                  throw new IllegalStateException("Duplicate history version");
+                          }
+                      }
+                      if(!rows.equals(Map.of("1",true,"2",true))) throw new IllegalStateException("Expected migration history absent");
+                      Files.writeString(report,"MIGRATION_SUCCESS applied_now="+applied+" validate=PASS history=V1:SUCCESS checksum="+checksums.get("1")+";V2:SUCCESS checksum="+checksums.get("2")+"\n");
+                  } catch(Throwable e) {
+                      // Never copy JDBC/Flyway exception messages or URLs into CI output.
+                      Files.writeString(report,"MIGRATION_FAILED stage="+stage+" exception="+e.getClass().getSimpleName()+"\n");
+                      System.exit(1);
+                  }
+              }
+          }
+          JAVA
+          if java --class-path "$(cat /tmp/tomato-migration-classpath)" "$work/TomatoMigration.java" "$work/result.txt" >"$work/private.log" 2>&1; then
+            cat "$work/result.txt"
+          else
+            if [[ -f "$work/result.txt" ]]; then cat "$work/result.txt"; else echo "MIGRATION_FAILED launcher exited before sanitized result"; fi
+            exit 1
+          fi
