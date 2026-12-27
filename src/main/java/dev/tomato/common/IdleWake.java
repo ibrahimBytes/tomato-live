@@ -41,6 +41,11 @@ public final class IdleWake {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCommit() { signal(); }
+                @Override public void afterCompletion(int status) {
+                    // If DB commit happened but its network acknowledgement was lost,
+                    // reconcile instead of assuming the durable job does not exist.
+                    if (status==STATUS_UNKNOWN) signal();
+                }
             });
         } else {
             // A direct nontransactional caller has already completed its write.
