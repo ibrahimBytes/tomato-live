@@ -18,6 +18,12 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -65,6 +71,8 @@ abstract class ApiContractChecks {
     @LocalServerPort int port;
     @Autowired JdbcTemplate jdbc;
     @Autowired IdleWake idleWake;
+    @Autowired Environment environment;
+    @Autowired PlatformTransactionManager txManager;
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private static final double LAT = 13.6288, LNG = 79.4192;
@@ -115,13 +123,90 @@ abstract class ApiContractChecks {
         awaitIdle();
     }
 
-    private void awaitIdle() throws InterruptedException {
+    private void awaitIdle() throws InterruptedException { awaitIdle(idleWake); }
+    private void awaitIdle(IdleWake wake) throws InterruptedException {
         long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
         while(System.nanoTime()<end) {
-            if (Arrays.stream(IdleWake.Lane.values()).allMatch(idleWake::idle)) return;
+            if (Arrays.stream(IdleWake.Lane.values()).allMatch(wake::idle)) return;
             Thread.sleep(100);
         }
         fail("Expected all durable work lanes to become idle");
+    }
+
+    @Test void pendingJobSurvivesUnavailableRiderAndDispatchesAfterPing() throws Exception {
+        awaitIdle();
+        Actors a=actors(1,1);
+        Actor rider=a.riders.getFirst();
+        jdbc.update("UPDATE riders SET last_ping=clock_timestamp()-interval '61 seconds' WHERE id=?::uuid",rider.id);
+        String order=ready(a);
+        // The empty candidate pool is not an empty durable queue.
+        Thread.sleep(900);
+        assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM dispatch_jobs WHERE order_id=?::uuid",Integer.class,order));
+        assertFalse(idleWake.idle(IdleWake.Lane.JOBS));
+        Response noOffers=get("/api/riders/"+rider.id+"/offers",rider);
+        assertTrue(noOffers.ok());
+        assertEquals(0,noOffers.body().path("offers").size());
+        assertTrue(location(rider,rider,LAT,LNG).ok());
+        String offer=awaitOffer(rider,order,Duration.ofSeconds(15));
+        assertNotNull(offer,"location update must make pending work dispatch");
+        assertTrue(accept(rider,offer).ok());
+        assertEquals(1,jdbc.queryForObject("SELECT active_count FROM riders WHERE id=?::uuid",Integer.class,rider.id));
+        assertTrue(status(order,rider,"PICKED_UP").ok());
+        assertTrue(status(order,rider,"DELIVERED").ok());
+        assertEquals(0,jdbc.queryForObject("SELECT active_count FROM riders WHERE id=?::uuid",Integer.class,rider.id));
+        awaitIdle();
+    }
+
+    @Test void freshApplicationRecoversPersistedReadyJobWithoutOriginalLocalWake() throws Exception {
+        awaitIdle();
+        Actors a=actors(1,1);
+        Actor rider=a.riders.getFirst();
+        assertTrue(location(rider,rider,LAT,LNG).ok());
+        String order=paidAccepted(a);
+        long before=idleWake.generation();
+        // Simulate a process losing its local wake after durable READY commit.
+        // No public API can write this fixture; this is a disposable test DB only.
+        new TransactionTemplate(txManager).executeWithoutResult(tx -> {
+            jdbc.update("UPDATE orders SET status='READY',updated_at=clock_timestamp() WHERE id=?::uuid",order);
+            jdbc.update("INSERT INTO dispatch_jobs(order_id,run_after) VALUES (?::uuid,clock_timestamp())",order);
+            jdbc.update("INSERT INTO event_outbox(kind,order_id) VALUES ('ORDER_READY',?::uuid)",order);
+        });
+        Thread.sleep(700);
+        assertEquals(before,idleWake.generation());
+        assertTrue(idleWake.idle(IdleWake.Lane.JOBS));
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM offers WHERE order_id=?::uuid",Integer.class,order));
+
+        // Start a fresh application against the same persisted DB/Redis, with
+        // an entirely new generation counter and closed/unused original lanes.
+        // This tests startup recovery without relying on an HTTP READY callback.
+        Map<String,Object> props=new HashMap<>();
+        for(String key:List.of("spring.datasource.url","spring.datasource.username","spring.datasource.password",
+                "spring.data.redis.url","tomato.jwt-secret","tomato.webhook-secret")) {
+            props.put(key,environment.getRequiredProperty(key));
+        }
+        props.put("server.port",0);
+        props.put("tomato.idle-aware-enabled",true);
+        props.put("tomato.eval-enabled",true);
+        props.put("tomato.ai-api-key","");
+        props.put("spring.datasource.hikari.minimum-idle",0);
+        props.put("spring.datasource.hikari.maximum-pool-size",5);
+        int originalPort=port;
+        try(var fresh=new SpringApplicationBuilder(TomatoApplication.class)
+                .initializers(ctx->ctx.getEnvironment().getPropertySources()
+                        .addFirst(new MapPropertySource("recovery-test",props))).run()) {
+            port=((ServletWebServerApplicationContext)fresh).getWebServer().getPort();
+            IdleWake freshWake=fresh.getBean(IdleWake.class);
+            assertNotSame(idleWake,freshWake);
+            String offer=awaitOffer(rider,order,Duration.ofSeconds(20));
+            assertNotNull(offer,"fresh process must recover persisted due job");
+            assertTrue(accept(rider,offer).ok());
+            assertEquals(rider.id,jdbc.queryForObject("SELECT rider_id::text FROM orders WHERE id=?::uuid",String.class,order));
+            assertTrue(status(order,rider,"PICKED_UP").ok());
+            assertTrue(status(order,rider,"DELIVERED").ok());
+            awaitIdle(freshWake);
+            assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM offers WHERE order_id=?::uuid AND status='ACCEPTED'",Integer.class,order));
+        } finally { port=originalPort; }
+        assertEquals(before,idleWake.generation(),"original context remained idle");
     }
 
     @Test void apiDocumentationIncludesRequiredContracts() throws Exception {
@@ -292,11 +377,16 @@ abstract class ApiContractChecks {
         return Map.of("restaurant_id",restaurant.id,"total",125,"pickup",Map.of("lat",LAT,"lng",LNG),"dropoff",Map.of("lat",LAT+.01,"lng",LNG+.01));
     }
     private String ready(Actors a) throws Exception {
+        String id=paidAccepted(a);
+        assertTrue(status(id,a.restaurant,"READY").ok());
+        return id;
+    }
+    private String paidAccepted(Actors a) throws Exception {
         Response create=post("/api/orders",a.customer,orderBody(a.restaurant),Map.of("Idempotency-Key",UUID.randomUUID().toString()));
         assertTrue(create.ok(),create.toString()); String id=create.body().path("id").asText();
         String raw=paymentBody(UUID.randomUUID().toString(),id); long now=Instant.now().getEpochSecond();
         assertTrue(webhook(raw,now,signature(now,raw)).ok());
-        assertTrue(status(id,a.restaurant,"ACCEPTED").ok()); assertTrue(status(id,a.restaurant,"READY").ok());return id;
+        assertTrue(status(id,a.restaurant,"ACCEPTED").ok()); return id;
     }
     private Response location(Actor rider,Actor caller,double lat,double lng) throws Exception{return post("/api/riders/"+rider.id+"/location",caller,Map.of("lat",lat,"lng",lng),Map.of());}
     private Response status(String id,Actor caller,String status) throws Exception{return post("/api/orders/"+id+"/status",caller,Map.of("status",status),Map.of());}
