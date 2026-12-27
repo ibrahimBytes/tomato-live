@@ -1,6 +1,7 @@
 package dev.tomato;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import dev.tomato.common.IdleWake;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -58,10 +59,12 @@ class ExternalIntegrationTest extends ApiContractChecks {
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "tomato.eval-enabled=true", "tomato.webhook-secret=whsec_aiopen_r2_test",
-        "tomato.jwt-secret=test-only-secret-1234567890123456789", "tomato.ai-api-key="})
+        "tomato.jwt-secret=test-only-secret-1234567890123456789", "tomato.ai-api-key=",
+        "tomato.idle-aware-enabled=true"})
 abstract class ApiContractChecks {
     @LocalServerPort int port;
     @Autowired JdbcTemplate jdbc;
+    @Autowired IdleWake idleWake;
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private static final double LAT = 13.6288, LNG = 79.4192;
@@ -85,6 +88,40 @@ abstract class ApiContractChecks {
                 Thread.sleep(100L * (attempt + 1));
             }
         }
+    }
+
+    @Test void idleWorkersWakeOnCommittedReadyAndSleepAgain() throws Exception {
+        awaitIdle();
+        Actors a=actors(1,1);
+        Actor rider=a.riders.getFirst();
+        assertTrue(location(rider,rider,LAT,LNG).ok());
+        long generation=idleWake.generation();
+        // Idle authenticated offer polls must not wake database schedulers.
+        for(int i=0;i<5;i++) {
+            assertTrue(get("/api/riders/"+rider.id+"/offers",rider).ok());
+            Thread.sleep(200);
+        }
+        assertEquals(generation,idleWake.generation());
+        assertTrue(idleWake.idle(IdleWake.Lane.JOBS));
+        assertTrue(idleWake.idle(IdleWake.Lane.OUTBOX));
+        assertTrue(idleWake.idle(IdleWake.Lane.OFFERS));
+        String order=ready(a);
+        String offer=awaitOffer(rider,order,Duration.ofSeconds(15));
+        assertNotNull(offer,"committed READY must wake idle dispatcher");
+        assertFalse(idleWake.idle(IdleWake.Lane.JOBS),"future offer expiry keeps queue active");
+        assertTrue(accept(rider,offer).ok());
+        assertTrue(status(order,rider,"PICKED_UP").ok());
+        assertTrue(status(order,rider,"DELIVERED").ok());
+        awaitIdle();
+    }
+
+    private void awaitIdle() throws InterruptedException {
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
+        while(System.nanoTime()<end) {
+            if (Arrays.stream(IdleWake.Lane.values()).allMatch(idleWake::idle)) return;
+            Thread.sleep(100);
+        }
+        fail("Expected all durable work lanes to become idle");
     }
 
     @Test void apiDocumentationIncludesRequiredContracts() throws Exception {
