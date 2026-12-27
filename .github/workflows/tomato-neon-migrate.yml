@@ -64,19 +64,26 @@ jobs:
                   Path report=Path.of(args[0]);
                   String stage="validate-secret-format";
                   try {
+                      stage="validate-url-present";
                       String url=required("MIGRATION_DATABASE_URL");
+                      stage="validate-user-present";
                       String user=required("MIGRATION_DATABASE_USER");
+                      stage="validate-password-present";
                       String password=required("MIGRATION_DATABASE_PASSWORD");
+                      stage="validate-jdbc-prefix";
                       if(!url.startsWith("jdbc:postgresql://")) throw new IllegalArgumentException("Invalid JDBC URL");
+                      stage="validate-jdbc-uri";
                       URI parsed=URI.create(url.substring(5));
                       String host=parsed.getHost();
                       String query=Optional.ofNullable(parsed.getRawQuery()).orElse("").toLowerCase(Locale.ROOT);
-                      if(host==null || !host.endsWith(".neon.tech") || host.contains("-pooler") ||
-                         parsed.getUserInfo()!=null ||
-                         Arrays.stream(query.split("&")).anyMatch(s->s.startsWith("user=")||s.startsWith("password=")) ||
-                         Arrays.stream(query.split("&")).noneMatch(s->Set.of("sslmode=require","sslmode=verify-ca","sslmode=verify-full").contains(s))) {
-                          throw new IllegalArgumentException("Use direct Neon JDBC URL with TLS and separate secrets");
-                      }
+                      stage="validate-neon-host";
+                      if(host==null || !host.endsWith(".neon.tech")) throw new IllegalArgumentException();
+                      stage="validate-direct-host";
+                      if(host.contains("-pooler")) throw new IllegalArgumentException();
+                      stage="validate-separated-credentials";
+                      if(parsed.getUserInfo()!=null || Arrays.stream(query.split("&")).anyMatch(s->s.startsWith("user=")||s.startsWith("password="))) throw new IllegalArgumentException();
+                      stage="validate-tls";
+                      if(Arrays.stream(query.split("&")).noneMatch(s->Set.of("sslmode=require","sslmode=verify-ca","sslmode=verify-full").contains(s))) throw new IllegalArgumentException();
                       stage="flyway-migrate";
                       Flyway flyway=Flyway.configure().dataSource(url,user,password)
                           .locations("filesystem:src/main/resources/db/migration")
