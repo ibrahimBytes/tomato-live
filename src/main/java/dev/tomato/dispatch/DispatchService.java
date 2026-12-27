@@ -1,6 +1,8 @@
 package dev.tomato.dispatch;
 
 import dev.tomato.common.ApiException;
+import dev.tomato.common.IdleWake;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -16,6 +18,7 @@ import java.util.UUID;
 @Service
 public class DispatchService {
     private final JdbcTemplate jdbc;
+    @Autowired private IdleWake idleWake;
     private final RiderLocations locations;
     private final double radiusKm;
 
@@ -44,8 +47,9 @@ public class DispatchService {
      */
     @org.springframework.scheduling.annotation.Scheduled(fixedDelayString="${tomato.offer-snapshot-ms:350}")
     public void refreshOfferProjection() {
-        if (!refreshingOffers.compareAndSet(false,true)) return;
+        if (idleWake.idle(IdleWake.Lane.OFFERS) || !refreshingOffers.compareAndSet(false,true)) return;
         try {
+        long observedGeneration=idleWake.generation();
         long started=System.nanoTime();
         var grouped=new java.util.HashMap<UUID,List<TimedOffer>>();
         jdbc.query("""
@@ -67,6 +71,7 @@ public class DispatchService {
             });
         grouped.replaceAll((rider,offers)->List.copyOf(offers));
         offerProjection=new OfferProjection(Map.copyOf(grouped),started);
+        if (grouped.isEmpty()) idleWake.markIdle(IdleWake.Lane.OFFERS,observedGeneration);
         } catch (org.springframework.dao.DataAccessException e) {
             LOG.warn("Offer projection temporarily stale: {}",e.getClass().getSimpleName());
         } finally { refreshingOffers.set(false); }
@@ -137,6 +142,7 @@ public class DispatchService {
                 SELECT count(*) FROM assigned
                 """, Integer.class,offerId,riderId);
         if (assigned != 1) throw ApiException.conflict("Offer expired or order already assigned");
+        idleWake.afterCommit();
         return accepted(offerId,orderId,riderId);
     }
 
@@ -160,6 +166,10 @@ public class DispatchService {
                 WHERE j.run_after<=clock_timestamp() ORDER BY j.run_after,j.order_id LIMIT ?
                 """,(rs,n)->new DueOrder(rs.getObject("id",UUID.class),
                   rs.getDouble("pickup_lat"),rs.getDouble("pickup_lng")),limit);
+    }
+
+    public boolean hasOutstandingJobs() {
+        return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM dispatch_jobs)",Boolean.class));
     }
 
     public List<UUID> nearbyHints(DueOrder order) {
@@ -263,6 +273,7 @@ public class DispatchService {
                     INSERT INTO event_outbox(kind,order_id)
                     SELECT 'OFFER_CREATED',order_id FROM offered
                     """,offerId,id,c.id());
+            idleWake.afterCommit();
             return;
         }
         reschedule(id,1);
