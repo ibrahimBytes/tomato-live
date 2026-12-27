@@ -70,20 +70,33 @@ jobs:
                       String user=required("MIGRATION_DATABASE_USER");
                       stage="validate-password-present";
                       String password=required("MIGRATION_DATABASE_PASSWORD");
-                      stage="validate-jdbc-prefix";
-                      if(!url.startsWith("jdbc:postgresql://")) throw new IllegalArgumentException("Invalid JDBC URL");
+                      stage="normalize-neon-uri";
+                      url=url.strip();
+                      if(url.startsWith("psql ")) url=url.substring(5).strip();
+                      if(url.length()>=2 && ((url.charAt(0)==39 && url.charAt(url.length()-1)==39) || (url.charAt(0)==34 && url.charAt(url.length()-1)==34))) url=url.substring(1,url.length()-1);
+                      if(url.startsWith("jdbc:postgresql://")) url=url.substring(5);
+                      else if(url.startsWith("postgres://")) url="postgresql://"+url.substring(11);
+                      if(!url.startsWith("postgresql://")) throw new IllegalArgumentException();
                       stage="validate-jdbc-uri";
-                      URI parsed=URI.create(url.substring(5));
+                      URI parsed=URI.create(url);
                       String host=parsed.getHost();
                       String query=Optional.ofNullable(parsed.getRawQuery()).orElse("").toLowerCase(Locale.ROOT);
                       stage="validate-neon-host";
-                      if(host==null || !host.endsWith(".neon.tech")) throw new IllegalArgumentException();
+                      if(host==null || !host.endsWith(".neon.tech") || parsed.getFragment()!=null || parsed.getRawPath()==null || parsed.getRawPath().length()<2) throw new IllegalArgumentException();
                       stage="validate-direct-host";
                       if(host.contains("-pooler")) throw new IllegalArgumentException();
                       stage="validate-separated-credentials";
-                      if(parsed.getUserInfo()!=null || Arrays.stream(query.split("&")).anyMatch(s->s.startsWith("user=")||s.startsWith("password="))) throw new IllegalArgumentException();
+                      String rawUserInfo=parsed.getRawUserInfo();
+                      if(rawUserInfo!=null) {
+                          int colon=rawUserInfo.indexOf(':');
+                          String uriUser=java.net.URLDecoder.decode((colon<0?rawUserInfo:rawUserInfo.substring(0,colon)).replace("+","%2B"),java.nio.charset.StandardCharsets.UTF_8);
+                          if(!uriUser.equals(user)) throw new IllegalArgumentException();
+                          if(colon>=0 && !java.net.URLDecoder.decode(rawUserInfo.substring(colon+1).replace("+","%2B"),java.nio.charset.StandardCharsets.UTF_8).equals(password)) throw new IllegalArgumentException();
+                      }
+                      if(Arrays.stream(query.split("&")).anyMatch(s->!s.startsWith("sslmode=")&&!s.startsWith("channel_binding="))) throw new IllegalArgumentException();
                       stage="validate-tls";
-                      if(Arrays.stream(query.split("&")).noneMatch(s->Set.of("sslmode=require","sslmode=verify-ca","sslmode=verify-full").contains(s))) throw new IllegalArgumentException();
+                      if(Arrays.stream(query.split("&")).filter(s->s.startsWith("sslmode=")).count()!=1 || Arrays.stream(query.split("&")).noneMatch(s->Set.of("sslmode=require","sslmode=verify-ca","sslmode=verify-full").contains(s))) throw new IllegalArgumentException();
+                      url="jdbc:postgresql://"+host+(parsed.getPort()<0?"":":"+parsed.getPort())+parsed.getRawPath()+"?"+parsed.getRawQuery();
                       stage="flyway-migrate";
                       Flyway flyway=Flyway.configure().dataSource(url,user,password)
                           .locations("filesystem:src/main/resources/db/migration")
@@ -117,7 +130,7 @@ jobs:
               }
           }
           JAVA
-          if java --class-path "$(cat /tmp/tomato-migration-classpath)" "$work/TomatoMigration.java" "$work/result.txt" >"$work/private.log" 2>&1; then
+          if java --class-path "$(cat /tmp/tomato-migration-classpath)" "$work/TomatoMigration.java" "$work/result.txt" >/dev/null 2>&1; then
             cat "$work/result.txt"
           else
             if [[ -f "$work/result.txt" ]]; then cat "$work/result.txt"; else echo "MIGRATION_FAILED launcher exited before sanitized result"; fi
