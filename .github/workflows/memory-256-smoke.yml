@@ -37,10 +37,10 @@ jobs:
           docker run -d --name tomato-db --network tomato-smoke-net \
             -e POSTGRES_DB=tomato -e POSTGRES_USER=tomato -e POSTGRES_PASSWORD=synthetic-ci-only postgres:17-alpine
           for i in $(seq 1 90); do
-            if docker exec tomato-db pg_isready -U tomato -d tomato >/dev/null 2>&1; then break; fi
+            if docker exec tomato-db pg_isready -h 127.0.0.1 -U tomato -d tomato >/dev/null 2>&1; then break; fi
             sleep 1
           done
-          docker exec tomato-db pg_isready -U tomato -d tomato
+          docker exec tomato-db pg_isready -h 127.0.0.1 -U tomato -d tomato
           started=$(date +%s)
           docker run -d --name tomato-small --network tomato-smoke-net -p 127.0.0.1:8080:8080 \
             --memory=256m --memory-swap=256m --cpus=.25 --pids-limit=256 \
