@@ -1,6 +1,8 @@
 package dev.tomato.dispatch;
 
 import jakarta.annotation.PreDestroy;
+import dev.tomato.common.IdleWake;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -28,6 +30,7 @@ public class DispatchWorker {
     private static final Logger log=LoggerFactory.getLogger(DispatchWorker.class);
     private static final String STREAM="tomato:events";
     private final JdbcTemplate jdbc;
+    @Autowired private IdleWake idleWake;
     private final StringRedisTemplate redis;
     private final DispatchService dispatch;
     private final ExecutorService workers=Executors.newFixedThreadPool(4);
@@ -48,11 +51,14 @@ public class DispatchWorker {
      */
     @Scheduled(fixedDelayString="${tomato.stream-interval-ms:500}")
     public void publishAndReadStream() {
-        if (System.currentTimeMillis()<retryRedisAfter) return;
+        if (idleWake.idle(IdleWake.Lane.OUTBOX) || System.currentTimeMillis()<retryRedisAfter) return;
+        long observedGeneration=idleWake.generation();
+        boolean emptyOutbox=false;
         try {
             List<Event> events=jdbc.query("""
                 SELECT id,kind,order_id FROM event_outbox WHERE published_at IS NULL ORDER BY id LIMIT 100
                 """,(rs,n)->new Event(rs.getLong("id"),rs.getString("kind"),rs.getObject("order_id",UUID.class)));
+            emptyOutbox=events.isEmpty();
             List<Long> published=new ArrayList<>();
             try {
                 for (Event event:events) {
@@ -82,19 +88,32 @@ public class DispatchWorker {
             if (wake) recoverDueJobs();
             // Jobs survive stream trimming, so bound the cache footprint.
             if (!events.isEmpty()) redis.opsForStream().trim(STREAM,10_000,true);
+            if (emptyOutbox && (records==null || records.size()<100))
+                idleWake.markIdle(IdleWake.Lane.OUTBOX,observedGeneration);
         } catch (RuntimeException ex) {
             retryRedisAfter=System.currentTimeMillis()+10_000;
+            // A successful empty durable outbox remains empty even if volatile
+            // stream reads fail; outstanding jobs have their own recovery gate.
+            if (emptyOutbox) idleWake.markIdle(IdleWake.Lane.OUTBOX,observedGeneration);
             log.warn("Redis stream delayed; DB queue recovery remains active: {}",ex.getClass().getSimpleName());
         }
     }
 
     @Scheduled(fixedDelayString="${tomato.dispatch-poll-ms:250}")
     public void recoverDueJobs() {
-        if (!draining.compareAndSet(false,true)) return;
+        if (idleWake.idle(IdleWake.Lane.JOBS) || !draining.compareAndSet(false,true)) return;
         try {
+            long observedGeneration=idleWake.generation();
             // Bounded concurrency: multiple jobs can progress in parallel, while
             // PostgreSQL SKIP LOCKED protects against duplicate workers/streams.
-            var tasks=dispatch.dueOrdersWithLocations(100).stream()
+            var due=dispatch.dueOrdersWithLocations(100);
+            if (idleWake.enabled() && due.isEmpty() && !dispatch.hasOutstandingJobs()) {
+                // An empty due result alone is not proof of empty queue:
+                // future offer expirations must keep this scheduler active.
+                idleWake.markIdle(IdleWake.Lane.JOBS,observedGeneration);
+                return;
+            }
+            var tasks=due.stream()
                     .map(order -> CompletableFuture.runAsync(() -> runOne(order),workers))
                     .toArray(CompletableFuture[]::new);
             CompletableFuture.allOf(tasks).join();
